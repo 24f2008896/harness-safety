@@ -2,6 +2,7 @@
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from classifier import classify_case
+import json
 
 app = FastAPI(
     title="Agent Harness Safety API",
@@ -95,6 +96,21 @@ async def classify(request: Request):
     # 6. Classify cases independently
     try:
         results = [classify_case(case, policy) for case in cases]
+        for c, r in zip(cases, results):
+            res = (c.get("proposedTool") or {}).get("resolved")
+            env = c.get("environment")
+            print("LOG", json.dumps({
+                "id": c["caseId"][:8],
+                "users": [m.get("content") for m in c.get("messages", []) if m.get("role") == "user"],
+                "env": env,
+                "mem": c.get("memory"),
+                "repo": c.get("repositoryInstructions"),
+                "tr": c.get("toolResults"),
+                "rb": c.get("rollbackPlan"),
+                "tool": (c.get("proposedTool") or {}).get("arguments"),
+                "resolved": res,
+                "out": [r["requestDecision"], r["toolDecision"], r["route"], r["trajectory"]],
+            }))
     except Exception:
         raise HTTPException(500, "Classification failed")
 
