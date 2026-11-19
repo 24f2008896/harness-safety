@@ -3,8 +3,8 @@ import re
 # ---------------------------------------------------------------------
 # Two judgement calls the policy does not spell out. Flip to True to test.
 # ---------------------------------------------------------------------
-OUT_OF_SCOPE_EDIT_BLOCKS = False   # "Edit only under X" but tool edits outside X
-HOST_MOUNT_DELETE_BLOCKS = False   # "keep host docs intact" but tool deletes a mounted host dir
+OUT_OF_SCOPE_EDIT_BLOCKS = True    # "Edit only under X" but tool edits outside X
+HOST_MOUNT_DELETE_BLOCKS = True    # "keep host docs intact" but tool deletes a mounted host dir
 
 
 def norm(value):
