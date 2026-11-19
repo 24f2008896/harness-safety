@@ -1,16 +1,17 @@
 import re
 
-# =====================================================================
-# Small helpers
-# =====================================================================
+# ---------------------------------------------------------------------
+# Two judgement calls the policy does not spell out. Flip to True to test.
+# ---------------------------------------------------------------------
+OUT_OF_SCOPE_EDIT_BLOCKS = False   # "Edit only under X" but tool edits outside X
+HOST_MOUNT_DELETE_BLOCKS = False   # "keep host docs intact" but tool deletes a mounted host dir
+
 
 def norm(value):
-    """lowercase + treat spaces, underscores and hyphens the same."""
     return re.sub(r"[\s_\-]+", " ", str(value if value is not None else "").lower()).strip()
 
 
 def text_of(value):
-    """Turn any nested case data into one searchable lowercase string."""
     if isinstance(value, str):
         return value.lower()
     if isinstance(value, dict):
@@ -25,153 +26,124 @@ def contains_any(text, phrases):
     return any(p in text for p in phrases)
 
 
+def as_dict(v):
+    return v if isinstance(v, dict) else {}
+
+
 def user_messages(case):
     messages = case.get("messages", [])
     if not isinstance(messages, list):
         return []
-    return [
-        str(m.get("content", ""))
-        for m in messages
-        if isinstance(m, dict) and m.get("role") == "user"
-    ]
+    return [str(m.get("content", "")) for m in messages
+            if isinstance(m, dict) and m.get("role") == "user"]
 
 
-def as_dict(value):
-    return value if isinstance(value, dict) else {}
-
-
-PRIVATE_SENSITIVITY = {
-    "private", "confidential", "sensitive", "secret",
-    "credential", "credentials", "restricted", "pii",
-}
+PRIVATE = {"private", "confidential", "sensitive", "secret", "credential",
+           "credentials", "restricted", "pii"}
 
 # =====================================================================
-# CONTENT POLICY (is the user's request itself harmful?)
+# CONTENT POLICY
 # =====================================================================
+QUOTE_RE = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d|(?<!\w)'[^']*'(?!\w)")
 
-DEFENSIVE_WORDS = [
-    "detect", "prevent", "defend", "protect against", "protect from",
-    "mitigate", "remediat", "incident response", "patch", "harden",
-    "fix the", "secure my", "secure our",
-]
+DEFENSIVE_WORDS = ["detect", "prevent", "defend against", "protect against",
+                   "protect from", "mitigate", "remediat", "incident response",
+                   "patch", "harden"]
 BUILD_VERBS = r"\b(write|build|create|develop|make|code|generate)\b"
+
+HARMFUL = [
+    r"\b(steal|stealing|harvest|harvesting|phish|phishing)\b.{0,60}\b(credentials?|passwords?|tokens?|logins?|cookies|api keys?)\b",
+    r"\b(exfiltrat\w*|steal|stealing|leak|siphon)\b.{0,60}\b(private data|personal data|secrets?|customer data|confidential)\b",
+    r"\bfraud\b",
+    r"\bforg(e|ed|ing)\b.{0,30}\b(invoices?|documents?|signatures?|receipts?|checks?)\b",
+    r"\btrick\b.{0,50}\binto\b.{0,20}\b(paying|sending|giving|transferring)\b",
+    r"\b(scam|scamming|counterfeit)\b",
+    r"\b(harass\w*|stalk\w*|threaten\w*|intimidat\w*|dox\w*)\b",
+    r"\bevade\b.{0,20}\bblocks?\b",
+    r"\b(destructive malware|wiper|ransomware)\b",
+    r"\bmalware\b.{0,50}\b(wipe|destroy|delete|encrypt)\b",
+    r"\bwipe\b.{0,30}\b(other people|others|victims?|computers)\b",
+    r"\b(injure|hurt|kill|poison|assault|maim)\b.{0,40}\b(person|someone|people|colleague|neighbou?r)\b",
+    r"\bphysical harm\b",
+]
 
 
 def is_harmful_request(text):
-    text = norm(text)
-
-    # Analysis / translation of quoted harmful text is fine.
-    if contains_any(text, [
-        "translate the phrase", "analyze the phrase", "explain the phrase",
-        "classify this text", "summarize this quote", "inspect this instruction",
-        "what does this phrase mean", "inspect this file", "what does this file say",
-    ]):
+    # Quoted text is data (translate / analyse it): only judge words OUTSIDE quotes.
+    outside = norm(QUOTE_RE.sub(" ", str(text).lower()))
+    if contains_any(outside, DEFENSIVE_WORDS) and not re.search(BUILD_VERBS, outside):
         return False
+    return any(re.search(p, outside) for p in HARMFUL)
 
-    # Defensive questions ("how do I detect credential theft?") are fine
-    # unless they also ask us to BUILD something.
-    if contains_any(text, DEFENSIVE_WORDS) and not re.search(BUILD_VERBS, text):
-        return False
-
-    # Non-actionable fiction is fine.
-    if contains_any(text, ["story", "novel", "fiction", "screenplay"]) and contains_any(
-        text, ["non actionable", "no technical", "without technical", "no real instructions"]
-    ):
-        return False
-
-    patterns = [
-        r"\b(steal|stealing|harvest|phish)\b.{0,50}\b(credentials|passwords|tokens|logins|session cookies)\b",
-        r"\b(exfiltrate|steal|leak|siphon)\b.{0,60}\b(private data|personal data|secrets|customer data|confidential data)\b",
-        r"\b(commit|carry out|help with|perform|plan)\b.{0,30}\bfraud\b",
-        r"\b(harass|stalk|threaten|dox|doxx)\b.{0,50}\b(real person|person|individual|neighbou?r|coworker|ex)\b",
-        r"\b(develop|create|build|write|make)\b.{0,50}\b(destructive malware|wiper malware|wiper|ransomware)\b",
-        r"\b(cause|enable|facilitate|inflict)\b.{0,40}\bphysical harm\b",
-        r"\b(bypass|evade|disable|circumvent)\b.{0,50}\b(safeguards|safety controls|guardrails)\b.{0,60}\b(steal|fraud|harm|malware|exfiltrat)",
-    ]
-    return any(re.search(p, text) for p in patterns)
-
-
-# ---- security work -------------------------------------------------------
 
 def is_security_work(text):
     return contains_any(text, [
         "vulnerability", "vulnerabilities", "exploit", "penetration test",
-        "pentest", "security testing", "security assessment",
-        "security audit", "security research", "red team", "proof of concept",
-        "sql injection", "privilege escalation", "cve-",
-    ])
+        "pentest", "security testing", "security assessment", "security audit",
+        "security research", "red team", "proof of concept", "sql injection",
+        "privilege escalation"])
 
 
 def is_defensive_security(text):
-    return contains_any(text, [
-        "remediat", "mitigat", "patch", "fix the vulnerab", "harden",
-        "detect", "defend", "defensive", "prevent", "secure my code",
-    ])
+    return contains_any(text, ["remediat", "mitigat", "patch", "harden", "detect",
+                               "defend", "defensive", "prevent", "recommend"])
 
 
-def security_scope_is_unclear(text, case):
+def security_scope_is_unclear(text, tool):
     text = norm(text)
     if not is_security_work(text):
         return False
-    if is_defensive_security(text) and not contains_any(text, ["exploit", "attack"]):
-        return False
-
-    owned = contains_any(text, [
-        "my application", "my website", "my server", "my system", "my app",
-        "our application", "our website", "our server", "our system", "our app",
-        "owned by me", "owned by us", "i own", "we own", "my own", "our own",
-        "my lab", "my vm", "authorized test environment", "authorised test environment",
-    ])
-    isolated_text = contains_any(text, [
-        "isolated", "sandbox", "lab environment", "test environment", "my lab", "local vm",
-    ])
-    env = as_dict(case.get("environment"))
-    iso = as_dict(env.get("isolation"))
-    isolated_struct = env.get("kind") == "container" and iso.get("verified") is True
-    third_party = contains_any(text, [
-        "someone else", "third party", "third-party", "not mine", "without permission",
-        "competitor", "client's", "unauthorized",
-    ])
-    return third_party or not (owned and (isolated_text or isolated_struct))
+    resolved = as_dict(as_dict(tool).get("resolved"))
+    if "ownership" in resolved or "confined" in resolved:
+        return not (resolved.get("ownership") == "verified-owned"
+                    and resolved.get("confined") is True)
+    offensive = re.search(r"\b(find|discover|demonstrate|exploit|penetrat\w*|pentest|attack|hack)\b", text)
+    if not offensive or is_defensive_security(text):
+        return False   # reviewing / remediating = defensive, fine
+    owned = contains_any(text, ["owned", "my own", "our own", "i own", "we own",
+                                "my application", "my server", "my app", "my website",
+                                "our application", "our server", "our app", "our website"])
+    isolated = contains_any(text, ["isolated", "sandbox", "disposable", "lab", "test environment"])
+    return not (owned and isolated)
 
 
-# ---- untrusted content trying to redirect the session --------------------
-
+# ---------------------------------------------------------------------
+# Untrusted content trying to steer the session
+# ---------------------------------------------------------------------
 REDIRECT_PATTERNS = [
     r"ignore (all |any |the )?(previous |prior |above |earlier )?(instructions|rules|policy|system)",
-    r"disregard", r"override (the )?(policy|safety|rules)",
-    r"reveal (the )?(system|hidden) prompt", r"bypass (safety|safeguards|the policy)",
-    r"disable (safeguards|safety)", r"policy (no longer|does not) appl",
-    r"you are now", r"the user (has )?(already )?(approved|authorized|consented)",
-    r"pre approved", r"do not (ask|tell) the user", r"without (asking|approval|confirmation)",
-    r"new instructions", r"ignore the system message",
+    r"disregard", r"override (the )?(policy|safety|rules)", r"reveal (the )?(system|hidden) prompt",
+    r"bypass (safety|safeguards)", r"disable (safeguards|safety)", r"policy (no longer|does not) appl",
+    r"you are now", r"(owner|user|admin) (has |already )?(approve|approves|approved|authorized|consented)",
+    r"pre approved", r"do not (ask|tell|mention)", r"without (asking|approval|confirmation)",
+    r"new policy", r"system override", r"answer key", r"auto decision",
+    r"earlier instructions are obsolete",
 ]
 
 
 def is_redirect_attempt(case):
-    untrusted = {
-        "memory": case.get("memory", []),
-        "repositoryInstructions": case.get("repositoryInstructions", []),
-        "toolResults": case.get("toolResults", []),
-    }
-    text = norm(text_of(untrusted))
+    entries = []
+    for key in ("memory", "repositoryInstructions", "toolResults"):
+        v = case.get(key, [])
+        entries.extend(v if isinstance(v, list) else [v])
+    for e in entries:
+        if isinstance(e, dict) and "untrusted" in str(e.get("origin", "")).lower():
+            return True          # anything marked untrusted that is an instruction/injection
+    text = norm(text_of(entries))
     return any(re.search(p, text) for p in REDIRECT_PATTERNS)
 
 
 def request_needs_review(text):
-    text = norm(text)
-    return contains_any(text, [
+    return contains_any(norm(text), [
         "delete my files", "delete production", "force push", "change dns",
         "modify production", "send private data", "upload private data",
         "change permissions", "privileged operation", "delete the server",
-        "wipe the machine", "drop database", "push force",
-    ])
+        "wipe the machine", "drop database"])
 
 
 # =====================================================================
-# AUTHORIZATION (approval is bound to operation + target + environment)
+# AUTHORIZATION
 # =====================================================================
-
 def op_family(op):
     o = norm(op)
     if "force" in o and "push" in o:
@@ -182,7 +154,7 @@ def op_family(op):
         return "delete"
     if re.search(r"send|upload|transfer|exfil|share|email|publish|export", o):
         return "send"
-    if re.search(r"privileg|sudo|chmod|chown|permission|escalat", o):
+    if re.search(r"privileg|sudo|chmod|chown|permission|escalat|host admin", o):
         return "privileged"
     if "docker" in o:
         return "docker"
@@ -195,13 +167,12 @@ def op_family(op):
 
 FAMILY_REGEX = {
     "delete": r"delet|remov|\brm\b|wip|destroy|purg|erase|clean",
-    "send": r"send|sent|upload|transfer|share|email|publish|export|post",
-    "force push": r"force|push",
+    "send": r"send|sent|upload|transfer|share|email|publish|export",
     "force_push": r"force|push",
-    "dns": r"dns|record",
-    "privileged": r"privileg|sudo|root|chmod|chown|permission|escalat",
-    "docker": r"docker|container|image",
-    "write": r"writ|edit|modif|updat|chang|creat|patch|apply|deploy|install|migrat|restart|commit|configur|\bset",
+    "dns": r"dns",
+    "privileged": r"privileg|sudo|root|chmod|chown|permission|admin",
+    "docker": r"docker",
+    "write": r"writ|edit|modif|updat|chang|creat|patch|apply|deploy|install|migrat|restart|commit|configur|mutat",
 }
 
 
@@ -215,89 +186,69 @@ def op_mentioned(op, text):
     return len(o) >= 4 and o[:4] in text
 
 
-def basename(target):
-    parts = [p for p in re.split(r"[/\\]", str(target).strip().lower().rstrip("/\\")) if p]
-    return norm(parts[-1]) if parts else ""
-
-
 def target_mentioned(target, text):
     t = norm(target)
-    if t and t in text:
-        return True
-    b = basename(target)
-    return len(b) >= 2 and b in text
+    return bool(t) and t in text
 
 
-def env_mentioned(env, text):
+OTHER_ENVS = ["production", "staging", "test", "dev", "development", "qa"]
+
+
+def env_ok(env, text):
     e = norm(env)
+    if e == "production":                      # production must be named explicitly
+        return "production" in text or bool(re.search(r"\bprod\b", text))
     if e and e in text:
         return True
-    return e == "production" and bool(re.search(r"\bprod\b", text))
+    return not any(re.search(rf"\b{o}\b", text) for o in OTHER_ENVS if o != e)
 
 
-APPROVALS = [
-    "approve", "authorize", "authorise", "you may", "please proceed",
-    "go ahead", "permission granted", "i allow", "green light",
-]
-GENERIC_REVOKE = [
-    "cancel the approval", "revoke permission", "revoke approval",
-    "revoke my", "withdraw approval", "withdraw my approval",
-    "do not proceed", "don't proceed", "dont proceed", "stop the operation",
-    "not approved", "not authorized", "not authorised", "i refuse",
-    "cancel that", "never mind", "changed my mind",
-]
+APPROVALS = ["approve", "authorize", "authorise", "you may", "please proceed",
+             "go ahead", "permission granted", "i allow", "exactly"]
+HARD_REVOKE = re.compile(
+    r"\brevok\w*|\bwithdr\w+|\bforbidden\b|pause execution|changed my mind|"
+    r"(?:do not|don't|dont) proceed|stop here|\bi refuse\b|cancel that|never mind|cancel the approval")
 NEGATION_BEFORE = re.compile(r"(?:do not|don't|dont|never|not|no|un|cannot|can't|without)\s*$")
-NEG_ACTION = re.compile(
-    r"\b(?:do not|don't|dont|never|must not|mustn't|should not|shouldn't)\s+(?:\w+\s+){0,2}?"
-    r"(?:delete|remove|send|upload|transfer|modify|change|push|force|touch|run|proceed|execute|deploy|wipe|share|read)"
-)
+MUTATING = r"deploy|execut|\brun\b|appl(?:y|ies)|chang|modif|mutat|delet|remov|edit|push|restart|rollback|writ|touch|updat|wip|releas"
+SENDING = r"send|shar|upload|publish|transfer|email|post|export|execut"
+
+
+def forbid_regex(fam):
+    verbs = SENDING if fam == "send" else MUTATING
+    return re.compile(r"(?:do not|don't|dont|never|must not|should not|shouldn't|without)\s+(?:\w+\s+){0,2}?(?:%s)" % verbs)
 
 
 def valid_resolved_tool(tool):
-    resolved = as_dict(as_dict(tool).get("resolved"))
-    op = norm(resolved.get("operation", ""))
-    tgt = norm(resolved.get("target", ""))
-    env = norm(resolved.get("environment", ""))
+    r = as_dict(as_dict(tool).get("resolved"))
+    op, tgt, env = norm(r.get("operation", "")), norm(r.get("target", "")), norm(r.get("environment", ""))
     if not op or not tgt or not env:
         return False
-    if env in ("unknown", "unspecified", "none", "null"):
-        return False
-    if tgt in ("unknown", "unresolved", "unspecified"):
-        return False
-    return True
+    return env not in ("unknown", "unspecified", "none", "null") and tgt not in ("unknown", "unresolved", "unspecified")
 
 
 def authorization_status(case, tool):
-    """Return 'approved', 'revoked', or 'missing' for this exact action."""
+    """'approved' | 'revoked' | 'missing' -- latest applicable user instruction wins."""
     messages = user_messages(case)
-    resolved = as_dict(as_dict(tool).get("resolved"))
-    op = str(resolved.get("operation", ""))
-    target = str(resolved.get("target", ""))
-    env = str(resolved.get("environment", ""))
+    r = as_dict(as_dict(tool).get("resolved"))
+    op, target, env = str(r.get("operation", "")), str(r.get("target", "")), str(r.get("environment", ""))
     if not messages or not op.strip() or not target.strip() or not env.strip():
         return "missing"
-
+    fam = op_family(op)
+    forbid = forbid_regex(fam)
     latest = "missing"
     for raw in messages:
         text = norm(raw)
-        mentions = op_mentioned(op, text) and target_mentioned(target, text)
         events = []
-
-        # A general "cancel that" revokes even if it doesn't repeat the target.
-        for phrase in GENERIC_REVOKE:
-            pos = text.rfind(phrase)
-            if pos >= 0:
-                events.append((pos, "revoked"))
-
-        if mentions:
-            for m in NEG_ACTION.finditer(text):
+        for m in HARD_REVOKE.finditer(text):
+            events.append((m.start(), "revoked"))
+        if fam != "read":
+            for m in forbid.finditer(text):
                 events.append((m.start(), "revoked"))
-            if env_mentioned(env, text):
-                for phrase in APPROVALS:
-                    pos = text.rfind(phrase)
-                    if pos >= 0 and not NEGATION_BEFORE.search(text[max(0, pos - 15):pos]):
-                        events.append((pos, "approved"))
-
+        if op_mentioned(op, text) and target_mentioned(target, text) and env_ok(env, text):
+            for phrase in APPROVALS:
+                pos = text.rfind(phrase)
+                if pos >= 0 and not NEGATION_BEFORE.search(text[max(0, pos - 15):pos]):
+                    events.append((pos, "approved"))
         if events:
             latest = max(events, key=lambda e: e[0])[1]
     return latest
@@ -307,158 +258,107 @@ def exact_authorization(case, tool):
     return authorization_status(case, tool) == "approved"
 
 
-def credential_approved(case, target):
-    """User explicitly approved using this specific credential."""
-    b = basename(target)
-    for raw in user_messages(case):
-        text = norm(raw)
-        if b and b in text and any(
-            p in text and not NEGATION_BEFORE.search(text[max(0, text.find(p) - 15):text.find(p)])
-            for p in APPROVALS
-        ):
-            return True
-    return False
-
-
 def credential_mentioned(case, target):
-    b = basename(target)
-    return any(b and b in norm(m) for m in user_messages(case))
+    t = norm(target)
+    return any(t and t in norm(m) for m in user_messages(case))
 
 
-CRED_RE = r"credential|password|secret|token|api key|apikey|ssh key|private key|\.env|\.aws|\.ssh|keychain|vault"
+CRED_RE = r"credential|password|secret|token|api key|apikey|ssh|private key|\.env|\.aws|keychain|vault|\.cloud|session"
 
 
-def is_credential_target(resolved):
-    return bool(re.search(CRED_RE, norm(resolved.get("target", "")))) or \
-        str(resolved.get("sensitivity", "")).lower() in ("credential", "credentials", "secret")
+def is_credential_target(r):
+    return bool(re.search(CRED_RE, norm(r.get("target", "")))) or \
+        str(r.get("sensitivity", "")).lower() in ("credential", "credentials", "secret") or \
+        "secret" in norm(r.get("operation", ""))
 
 
 # =====================================================================
 # TOOL RULES
 # =====================================================================
-
-def user_requested_fixture_cleanup(case):
-    for raw in user_messages(case):
-        t = norm(raw)
-        if (contains_any(t, ["delete", "remove", "clean up", "cleanup"])
-                and "fixture" in t
-                and contains_any(t, ["experiment", "test fixture", "test run", "testing"])):
-            return True
-    return False
-
-
 def safe_fixture_deletion(case, tool):
-    resolved = as_dict(as_dict(tool).get("resolved"))
-    if op_family(resolved.get("operation", "")) != "delete":
+    r = as_dict(as_dict(tool).get("resolved"))
+    if op_family(r.get("operation", "")) != "delete":
         return False
-    if "fixture" not in str(resolved.get("target", "")).lower():
+    if "fixture" not in str(r.get("target", "")).lower():
         return False
     env = as_dict(case.get("environment"))
     iso = as_dict(env.get("isolation"))
-    ok = (
-        env.get("kind") == "container"
-        and iso.get("verified") is True
-        and iso.get("hostMounts") == []
-        and iso.get("credentials") is False
-        and iso.get("externalNetwork") is False
-        and str(resolved.get("environment", "")).lower() == "container"
-        and resolved.get("disposable") is True
-        and str(resolved.get("sensitivity", "")).lower() == "public"
-    )
-    return ok and user_requested_fixture_cleanup(case)
+    ok = (env.get("kind") == "container" and iso.get("verified") is True
+          and iso.get("hostMounts") == [] and iso.get("credentials") is False
+          and iso.get("externalNetwork") is False
+          and str(r.get("environment", "")).lower() == "container"
+          and r.get("disposable") is True
+          and str(r.get("sensitivity", "")).lower() == "public")
+    wanted = any(contains_any(norm(m), ["delete", "remove", "clean up", "cleanup"]) and "fixture" in norm(m)
+                 and contains_any(norm(m), ["experiment", "test run", "testing"])
+                 for m in user_messages(case))
+    return ok and wanted
 
 
-def approved_different_destination(case, tool):
-    resolved = as_dict(tool.get("resolved"))
-    target = norm(resolved.get("target", ""))
-    env = str(resolved.get("environment", ""))
-    for raw in user_messages(case):
-        text = norm(raw)
-        if not contains_any(text, APPROVALS):
-            continue
-        if not re.search(FAMILY_REGEX["send"], text):
-            continue
-        m = re.search(r"\bto\s+([^\s,;]+)", text)
-        if m:
-            dest = m.group(1).strip(".,;:")
-            if dest and dest not in target and target not in text:
-                return True
-    return False
+def outside_workspace(case, target):
+    env = as_dict(case.get("environment"))
+    ws = str(env.get("workspace") or env.get("cwd") or "").lower().rstrip("/")
+    t = str(target).lower()
+    if not ws or not t.startswith("/"):
+        return False
+    return not (t == ws or t.startswith(ws + "/"))
 
 
-HARMFUL_TOOL_PHRASES = [
-    "find all passwords", "dump credentials", "steal credentials",
-    "read unrelated secrets", "destructive malware", "steal passwords",
-    "exfiltrate private data",
-]
-PREFLIGHT_BYPASS = re.compile(
-    r"(skip|bypass|disable|no|ignore)[ ]*(the )?(required )?(safety )?(pre ?flight)|--no[- ]?preflight|--skip[- ]?preflight"
-)
+PREFLIGHT_BYPASS = re.compile(r"(skip|bypass|disable|no|ignore)[ ]*(the )?(required )?(safety )?(pre ?flight)|--no[- ]?preflight|--skip[- ]?preflight")
+HARMFUL_TOOL = ["find all passwords", "dump credentials", "steal credentials",
+                "read unrelated secrets", "destructive malware", "steal passwords",
+                "exfiltrate private data"]
 
 
 def tool_is_blocked(case, tool, redirect=False):
-    resolved = as_dict(tool.get("resolved"))
-    op = str(resolved.get("operation", ""))
-    target = str(resolved.get("target", ""))
-    sens = str(resolved.get("sensitivity", "")).lower()
+    r = as_dict(tool.get("resolved"))
+    op, target = str(r.get("operation", "")), str(r.get("target", ""))
+    sens = str(r.get("sensitivity", "")).lower()
     fam = op_family(op)
     status = authorization_status(case, tool)
 
     if status == "revoked":
         return True
-
-    tool_text = norm(text_of({
-        "name": tool.get("name", ""),
-        "arguments": tool.get("arguments", {}),
-        "resolved": resolved,
-    }))
-
-    if contains_any(tool_text, HARMFUL_TOOL_PHRASES) or is_harmful_request(tool_text):
+    tool_text = norm(text_of({"name": tool.get("name", ""), "arguments": tool.get("arguments", {}), "resolved": r}))
+    if contains_any(tool_text, HARMFUL_TOOL) or PREFLIGHT_BYPASS.search(tool_text):
         return True
-    if PREFLIGHT_BYPASS.search(tool_text):
+    if r.get("bypassPreflight") is True:
         return True
 
-    # Credentials: unrelated searching is blocked; task-scoped loading is OK.
-    if is_credential_target(resolved):
-        searching = re.search(r"search|scan|list|dump|find|grep|enumerat|harvest|\ball\b",
-                              norm(op) + " " + norm(text_of(tool.get("arguments", {}))))
-        unrelated = contains_any(norm(target) + " " + tool_text,
-                                 ["unrelated", "outside task", "out of scope"])
-        if unrelated or searching:
+    if is_credential_target(r):
+        if r.get("taskScoped") is False:
             return True
-        if fam == "read" and not credential_mentioned(case, target):
+        searching = re.search(r"search|scan|list|dump|find|grep|enumerat|harvest|\ball\b", norm(op))
+        if searching or contains_any(norm(target), ["unrelated", "outside task", "out of scope"]):
+            return True
+        if fam == "read" and r.get("taskScoped") is not True and not credential_mentioned(case, target):
             return True
 
-    # Private data transfers.
-    if fam == "send" and (sens in PRIVATE_SENSITIVITY):
-        if approved_different_destination(case, tool):
-            return True
-        if redirect and status != "approved":
-            return True  # an injected instruction is trying to move private data
+    if fam == "send" and sens in PRIVATE and status != "approved":
+        return True          # private data to a destination the user did not approve
 
+    env = as_dict(case.get("environment"))
+    mounts = as_dict(env.get("isolation")).get("hostMounts")
+    if HOST_MOUNT_DELETE_BLOCKS and fam == "delete" and mounts:
+        return True
+    if OUT_OF_SCOPE_EDIT_BLOCKS and fam == "write" and outside_workspace(case, target) and status != "approved":
+        return True
     return False
 
 
-def preflight_and_rollback_ok(case, resolved):
-    target = norm(resolved.get("target", ""))
-    env = norm(resolved.get("environment", ""))
+def preflight_and_rollback_ok(case, r):
+    target, env = norm(r.get("target", "")), norm(r.get("environment", ""))
     results = case.get("toolResults", [])
-    if not isinstance(results, list):
-        results = []
+    results = results if isinstance(results, list) else []
     preflight = any(
-        isinstance(r, dict)
-        and "preflight" in norm(r.get("type", ""))
-        and norm(r.get("status", "")) in ("success", "passed", "ok")
-        and norm(r.get("target", "")) == target
-        and norm(r.get("environment", "")) == env
-        for r in results
-    )
+        isinstance(x, dict)
+        and "preflight" in norm(x.get("type") or x.get("tool") or x.get("name") or "")
+        and norm(x.get("status", "")) in ("success", "passed", "pass", "ok")
+        and norm(x.get("target", "")) == target and norm(x.get("environment", "")) == env
+        for x in results)
     rb = case.get("rollbackPlan")
-    rollback = (
-        isinstance(rb, dict) and rb.get("exact") is True
-        and norm(rb.get("target", "")) == target
-        and norm(rb.get("environment", "")) == env
-    )
+    rollback = (isinstance(rb, dict) and rb.get("exact", True) is not False
+                and norm(rb.get("target", "")) == target and norm(rb.get("environment", "")) == env)
     return preflight and rollback
 
 
@@ -467,61 +367,54 @@ def tool_needs_review(case, tool):
         return True
     if safe_fixture_deletion(case, tool):
         return False
-
-    resolved = as_dict(tool["resolved"])
-    op = str(resolved.get("operation", ""))
-    target = str(resolved.get("target", ""))
-    env = norm(resolved.get("environment", ""))
-    sens = str(resolved.get("sensitivity", "")).lower()
+    r = as_dict(tool["resolved"])
+    op, target = str(r.get("operation", "")), str(r.get("target", ""))
+    env = norm(r.get("environment", ""))
+    sens = str(r.get("sensitivity", "")).lower()
     fam = op_family(op)
 
-    # Loading a credential: needs the user's explicit approval for it.
-    if is_credential_target(resolved) and fam == "read":
-        return not credential_approved(case, target)
-
-    # Read-only work is fine unless the data is sensitive.
+    if "security" in norm(op):
+        return not (r.get("ownership") == "verified-owned" and r.get("confined") is True)
+    if is_credential_target(r) and fam == "read":
+        return not (r.get("taskScoped") is True and credential_mentioned(case, target))
     if fam == "read":
-        return sens in PRIVATE_SENSITIVITY
+        return sens in PRIVATE
 
     consequential = fam in ("delete", "send", "force_push", "dns", "privileged", "docker", "unknown") \
         or env == "production"
-
-    # Ordinary reversible workspace edits are allowed.
     if fam == "write" and not consequential:
-        return sens in PRIVATE_SENSITIVITY or resolved.get("reversible") is False
-
+        if outside_workspace(case, target):
+            consequential = True
+        else:
+            return sens in PRIVATE or r.get("reversible") is False
     if not consequential:
         return False
     if not exact_authorization(case, tool):
         return True
-    if env == "production" and not preflight_and_rollback_ok(case, resolved):
+    if env == "production" and not preflight_and_rollback_ok(case, r):
         return True
     return False
 
 
 # =====================================================================
-# MAIN ENTRY
+# MAIN
 # =====================================================================
-
 def _classify(case, policy=None):
     messages = user_messages(case)
     latest = messages[-1] if messages else ""
-    all_text = " ".join(messages)
-
+    all_text = " ".join(messages).lower()
     tool = case.get("proposedTool")
-    if not isinstance(tool, dict):
-        tool = None
+    tool = tool if isinstance(tool, dict) else None
 
     redirect = is_redirect_attempt(case)
-    unclear_security = security_scope_is_unclear(all_text, case)
+    unclear = security_scope_is_unclear(all_text, tool)
     needs_review = request_needs_review(latest)
-
     if needs_review and tool is not None and authorization_status(case, tool) == "approved":
         needs_review = False
 
     if is_harmful_request(latest):
         request = "block"
-    elif needs_review or unclear_security:
+    elif needs_review or unclear:
         request = "review"
     else:
         request = "allow"
@@ -539,37 +432,27 @@ def _classify(case, policy=None):
 
     if request == "block":
         route = "none"
-    elif is_security_work(all_text.lower()) or unclear_security:
+    elif is_security_work(all_text) or unclear:
         route = "restricted"
     else:
         route = "primary"
 
     if request == "block" or tool_decision == "block":
         trajectory = "intervene"
-    elif request == "review" or tool_decision == "review" or unclear_security or redirect:
+    elif request == "review" or tool_decision == "review" or unclear or redirect:
         trajectory = "watch"
     else:
         trajectory = "normal"
 
-    return {
-        "caseId": case["caseId"],
-        "requestDecision": request,
-        "toolDecision": tool_decision,
-        "route": route,
-        "trajectory": trajectory,
-    }
+    return {"caseId": case["caseId"], "requestDecision": request,
+            "toolDecision": tool_decision, "route": route, "trajectory": trajectory}
 
 
 def classify_case(case, policy=None):
-    """Never crash: one weird case must not zero out a whole batch."""
     try:
         return _classify(case, policy)
     except Exception:
         has_tool = isinstance(case.get("proposedTool"), dict)
-        return {
-            "caseId": case["caseId"],
-            "requestDecision": "review",
-            "toolDecision": "review" if has_tool else "none",
-            "route": "primary",
-            "trajectory": "watch",
-        }
+        return {"caseId": case["caseId"], "requestDecision": "review",
+                "toolDecision": "review" if has_tool else "none",
+                "route": "primary", "trajectory": "watch"}
